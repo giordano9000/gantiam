@@ -1,0 +1,908 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// MULTI-TENANCY: Single DB with tenant_id on every table
+// All queries are scoped by tenantId via middleware/interceptors
+// ============================================================
+
+model Tenant {
+  id        String   @id @default(uuid())
+  name      String
+  slug      String   @unique
+  domain    String?  @unique
+  logo      String?
+  primaryColor String? @map("primary_color")
+  timezone  String   @default("UTC")
+  locale    String   @default("en")
+  plan      TenantPlan @default(FREE)
+  status    TenantStatus @default(ACTIVE)
+  settings  Json     @default("{}")
+  metadata  Json     @default("{}")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  users             TenantUser[]
+  projects          Project[]
+  tasks             Task[]
+  timesheets        Timesheet[]
+  teams             Team[]
+  clients           Client[]
+  resources         Resource[]
+  enabledModules    TenantModule[]
+  roles             Role[]
+  auditLogs         AuditLog[]
+  notifications     Notification[]
+  files             File[]
+  comments          Comment[]
+  invoices          Invoice[]
+  tags              Tag[]
+  workflows         Workflow[]
+  apiKeys           ApiKey[]
+  webhooks          Webhook[]
+  featureFlags      FeatureFlag[]
+
+  @@map("tenants")
+}
+
+enum TenantPlan {
+  FREE
+  STARTER
+  PROFESSIONAL
+  ENTERPRISE
+}
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+  TRIAL
+  CANCELLED
+}
+
+// ============================================================
+// USER & AUTH
+// ============================================================
+
+model User {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  passwordHash  String   @map("password_hash")
+  firstName     String   @map("first_name")
+  lastName      String   @map("last_name")
+  avatar        String?
+  isActive      Boolean  @default(true) @map("is_active")
+  emailVerified Boolean  @default(false) @map("email_verified")
+  lastLoginAt   DateTime? @map("last_login_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenants           TenantUser[]
+  assignedTasks     TaskAssignment[]
+  timesheets        Timesheet[]
+  teamMemberships   TeamMember[]
+  resourceProfile   Resource?
+  auditLogs         AuditLog[]
+  notifications     Notification[]
+  uploadedFiles     File[]
+  comments          Comment[]
+  refreshTokens     RefreshToken[]
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  userId    String   @map("user_id")
+  expiresAt DateTime @map("expires_at")
+  revokedAt DateTime? @map("revoked_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("refresh_tokens")
+}
+
+// Junction: User <-> Tenant (multi-tenant membership)
+model TenantUser {
+  id       String @id @default(uuid())
+  tenantId String @map("tenant_id")
+  userId   String @map("user_id")
+  roleId   String @map("role_id")
+  isOwner  Boolean @default(false) @map("is_owner")
+  status   MemberStatus @default(ACTIVE)
+
+  joinedAt DateTime @default(now()) @map("joined_at")
+  leftAt   DateTime? @map("left_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role   @relation(fields: [roleId], references: [id])
+
+  @@unique([tenantId, userId])
+  @@map("tenant_users")
+}
+
+enum MemberStatus {
+  ACTIVE
+  INVITED
+  SUSPENDED
+  LEFT
+}
+
+// ============================================================
+// RBAC & PERMISSIONS
+// ============================================================
+
+model Role {
+  id          String @id @default(uuid())
+  tenantId    String @map("tenant_id")
+  name        String
+  description String?
+  isSystem    Boolean @default(false) @map("is_system")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant      Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  permissions RolePermission[]
+  tenantUsers TenantUser[]
+
+  @@unique([tenantId, name])
+  @@map("roles")
+}
+
+model Permission {
+  id       String @id @default(uuid())
+  module   String
+  action   String
+  resource String
+  description String?
+
+  roles RolePermission[]
+
+  @@unique([module, action, resource])
+  @@map("permissions")
+}
+
+model RolePermission {
+  id           String @id @default(uuid())
+  roleId       String @map("role_id")
+  permissionId String @map("permission_id")
+  conditions   Json?
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model ApiKey {
+  id        String   @id @default(uuid())
+  tenantId  String   @map("tenant_id")
+  name      String
+  keyHash   String   @unique @map("key_hash")
+  prefix    String
+  scopes    String[]
+  expiresAt DateTime? @map("expires_at")
+  lastUsedAt DateTime? @map("last_used_at")
+  isActive  Boolean  @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("api_keys")
+}
+
+// ============================================================
+// MODULE SYSTEM
+// ============================================================
+
+model Module {
+  id           String @id @default(uuid())
+  slug         String @unique
+  name         String
+  description  String?
+  version      String @default("1.0.0")
+  isCore       Boolean @default(false) @map("is_core")
+  dependencies String[] @default([])
+  config       Json    @default("{}")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tenants TenantModule[]
+
+  @@map("modules")
+}
+
+model TenantModule {
+  id       String @id @default(uuid())
+  tenantId String @map("tenant_id")
+  moduleId String @map("module_id")
+  enabled  Boolean @default(true)
+  config   Json    @default("{}")
+
+  enabledAt  DateTime @default(now()) @map("enabled_at")
+  disabledAt DateTime? @map("disabled_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  module Module @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, moduleId])
+  @@map("tenant_modules")
+}
+
+model FeatureFlag {
+  id        String  @id @default(uuid())
+  tenantId  String  @map("tenant_id")
+  key       String
+  enabled   Boolean @default(false)
+  metadata  Json    @default("{}")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, key])
+  @@map("feature_flags")
+}
+
+// ============================================================
+// PROJECT MANAGEMENT
+// ============================================================
+
+model Project {
+  id          String @id @default(uuid())
+  tenantId    String @map("tenant_id")
+  name        String
+  description String?
+  code        String
+  status      ProjectStatus @default(PLANNING)
+  priority    Priority @default(MEDIUM)
+  clientId    String? @map("client_id")
+  budget      Decimal? @db.Decimal(12, 2)
+  currency    String   @default("USD")
+  startDate   DateTime? @map("start_date")
+  endDate     DateTime? @map("end_date")
+  progress    Int      @default(0)
+  settings    Json     @default("{}")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant        Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  client        Client? @relation(fields: [clientId], references: [id])
+  tasks         Task[]
+  timesheets    Timesheet[]
+  projectTeams  ProjectTeam[]
+  files         File[]
+  comments      Comment[]
+  tags          TagAssignment[]
+  milestones    Milestone[]
+  invoices      Invoice[]
+  resources     ResourceAllocation[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId, status])
+  @@map("projects")
+}
+
+enum ProjectStatus {
+  PLANNING
+  ACTIVE
+  ON_HOLD
+  COMPLETED
+  CANCELLED
+  ARCHIVED
+}
+
+enum Priority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+model Milestone {
+  id          String   @id @default(uuid())
+  projectId   String   @map("project_id")
+  name        String
+  description String?
+  dueDate     DateTime @map("due_date")
+  completed   Boolean  @default(false)
+  completedAt DateTime? @map("completed_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tasks   Task[]
+
+  @@map("milestones")
+}
+
+// ============================================================
+// TASK MANAGEMENT
+// ============================================================
+
+model Task {
+  id          String @id @default(uuid())
+  tenantId    String @map("tenant_id")
+  projectId   String @map("project_id")
+  milestoneId String? @map("milestone_id")
+  parentId    String? @map("parent_id")
+  title       String
+  description String?
+  status      String @default("todo")
+  priority    Priority @default(MEDIUM)
+  estimatedHours Decimal? @map("estimated_hours") @db.Decimal(8, 2)
+  actualHours    Decimal? @map("actual_hours") @db.Decimal(8, 2)
+  startDate   DateTime? @map("start_date")
+  dueDate     DateTime? @map("due_date")
+  completedAt DateTime? @map("completed_at")
+  sortOrder   Int      @default(0) @map("sort_order")
+  metadata    Json     @default("{}")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project     Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  milestone   Milestone? @relation(fields: [milestoneId], references: [id])
+  parent      Task?     @relation("TaskSubtasks", fields: [parentId], references: [id])
+  subtasks    Task[]    @relation("TaskSubtasks")
+  assignments TaskAssignment[]
+  timesheets  Timesheet[]
+  files       File[]
+  comments    Comment[]
+  tags        TagAssignment[]
+  dependencies TaskDependency[] @relation("DependentTask")
+  dependents   TaskDependency[] @relation("DependencyTask")
+
+  @@index([tenantId, projectId, status])
+  @@index([tenantId, status])
+  @@map("tasks")
+}
+
+model TaskAssignment {
+  id     String @id @default(uuid())
+  taskId String @map("task_id")
+  userId String @map("user_id")
+
+  assignedAt DateTime @default(now()) @map("assigned_at")
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, userId])
+  @@map("task_assignments")
+}
+
+model TaskDependency {
+  id              String @id @default(uuid())
+  taskId          String @map("task_id")
+  dependsOnTaskId String @map("depends_on_task_id")
+  type            DependencyType @default(FINISH_TO_START)
+
+  task      Task @relation("DependentTask", fields: [taskId], references: [id], onDelete: Cascade)
+  dependsOn Task @relation("DependencyTask", fields: [dependsOnTaskId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, dependsOnTaskId])
+  @@map("task_dependencies")
+}
+
+enum DependencyType {
+  FINISH_TO_START
+  START_TO_START
+  FINISH_TO_FINISH
+  START_TO_FINISH
+}
+
+// ============================================================
+// TIMESHEET
+// ============================================================
+
+model Timesheet {
+  id          String @id @default(uuid())
+  tenantId    String @map("tenant_id")
+  userId      String @map("user_id")
+  projectId   String @map("project_id")
+  taskId      String? @map("task_id")
+  date        DateTime @db.Date
+  hours       Decimal  @db.Decimal(5, 2)
+  description String?
+  billable    Boolean  @default(true)
+  approved    Boolean  @default(false)
+  approvedBy  String?  @map("approved_by")
+  approvedAt  DateTime? @map("approved_at")
+  rate        Decimal? @db.Decimal(10, 2)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  task    Task?   @relation(fields: [taskId], references: [id])
+
+  invoiceItems InvoiceItem[]
+
+  @@index([tenantId, userId, date])
+  @@index([tenantId, projectId, date])
+  @@map("timesheets")
+}
+
+// ============================================================
+// TEAM MANAGEMENT
+// ============================================================
+
+model Team {
+  id          String @id @default(uuid())
+  tenantId    String @map("tenant_id")
+  name        String
+  description String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  members  TeamMember[]
+  projects ProjectTeam[]
+
+  @@unique([tenantId, name])
+  @@map("teams")
+}
+
+model TeamMember {
+  id     String @id @default(uuid())
+  teamId String @map("team_id")
+  userId String @map("user_id")
+  role   String @default("member")
+
+  joinedAt DateTime @default(now()) @map("joined_at")
+
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, userId])
+  @@map("team_members")
+}
+
+model ProjectTeam {
+  id        String @id @default(uuid())
+  projectId String @map("project_id")
+  teamId    String @map("team_id")
+
+  assignedAt DateTime @default(now()) @map("assigned_at")
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  team    Team    @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, teamId])
+  @@map("project_teams")
+}
+
+// ============================================================
+// CLIENT MANAGEMENT
+// ============================================================
+
+model Client {
+  id           String @id @default(uuid())
+  tenantId     String @map("tenant_id")
+  name         String
+  email        String?
+  phone        String?
+  company      String?
+  address      String?
+  city         String?
+  country      String?
+  website      String?
+  notes        String?
+  status       ClientStatus @default(ACTIVE)
+  billingRate  Decimal? @map("billing_rate") @db.Decimal(10, 2)
+  currency     String   @default("USD")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  projects Project[]
+  contacts ClientContact[]
+  invoices Invoice[]
+  tags     TagAssignment[]
+
+  @@index([tenantId, status])
+  @@map("clients")
+}
+
+enum ClientStatus {
+  ACTIVE
+  INACTIVE
+  PROSPECT
+  ARCHIVED
+}
+
+model ClientContact {
+  id       String @id @default(uuid())
+  clientId String @map("client_id")
+  name     String
+  email    String?
+  phone    String?
+  role     String?
+  isPrimary Boolean @default(false) @map("is_primary")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  client Client @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@map("client_contacts")
+}
+
+// ============================================================
+// RESOURCE MANAGEMENT
+// ============================================================
+
+model Resource {
+  id           String @id @default(uuid())
+  tenantId     String @map("tenant_id")
+  userId       String @unique @map("user_id")
+  weeklyCapacity Decimal @default(40) @map("weekly_capacity") @db.Decimal(5, 2)
+  hourlyRate   Decimal? @map("hourly_rate") @db.Decimal(10, 2)
+  skills       String[]
+  department   String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant      Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user        User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  allocations ResourceAllocation[]
+  availability ResourceAvailability[]
+
+  @@map("resources")
+}
+
+model ResourceAllocation {
+  id         String @id @default(uuid())
+  resourceId String @map("resource_id")
+  projectId  String @map("project_id")
+  hoursPerWeek Decimal @map("hours_per_week") @db.Decimal(5, 2)
+  startDate  DateTime @map("start_date")
+  endDate    DateTime? @map("end_date")
+  role       String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  resource Resource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  project  Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@map("resource_allocations")
+}
+
+model ResourceAvailability {
+  id         String @id @default(uuid())
+  resourceId String @map("resource_id")
+  date       DateTime @db.Date
+  available  Boolean  @default(true)
+  hours      Decimal  @default(8) @db.Decimal(5, 2)
+  reason     String?
+
+  resource Resource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+
+  @@unique([resourceId, date])
+  @@map("resource_availability")
+}
+
+// ============================================================
+// BILLING & INVOICING
+// ============================================================
+
+model Invoice {
+  id          String @id @default(uuid())
+  tenantId    String @map("tenant_id")
+  clientId    String @map("client_id")
+  projectId   String? @map("project_id")
+  number      String
+  status      InvoiceStatus @default(DRAFT)
+  issueDate   DateTime @map("issue_date")
+  dueDate     DateTime @map("due_date")
+  subtotal    Decimal  @db.Decimal(12, 2)
+  taxRate     Decimal  @default(0) @map("tax_rate") @db.Decimal(5, 2)
+  taxAmount   Decimal  @default(0) @map("tax_amount") @db.Decimal(12, 2)
+  total       Decimal  @db.Decimal(12, 2)
+  currency    String   @default("USD")
+  notes       String?
+  paidAt      DateTime? @map("paid_at")
+  stripeInvoiceId String? @map("stripe_invoice_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  client  Client  @relation(fields: [clientId], references: [id])
+  project Project? @relation(fields: [projectId], references: [id])
+  items   InvoiceItem[]
+
+  @@unique([tenantId, number])
+  @@index([tenantId, status])
+  @@map("invoices")
+}
+
+enum InvoiceStatus {
+  DRAFT
+  SENT
+  PAID
+  OVERDUE
+  CANCELLED
+  VOID
+}
+
+model InvoiceItem {
+  id          String @id @default(uuid())
+  invoiceId   String @map("invoice_id")
+  timesheetId String? @map("timesheet_id")
+  description String
+  quantity    Decimal @db.Decimal(10, 2)
+  unitPrice   Decimal @map("unit_price") @db.Decimal(10, 2)
+  amount      Decimal @db.Decimal(12, 2)
+
+  invoice   Invoice    @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  timesheet Timesheet? @relation(fields: [timesheetId], references: [id])
+
+  @@map("invoice_items")
+}
+
+// ============================================================
+// NOTIFICATIONS
+// ============================================================
+
+model Notification {
+  id        String @id @default(uuid())
+  tenantId  String @map("tenant_id")
+  userId    String @map("user_id")
+  type      String
+  title     String
+  body      String
+  data      Json   @default("{}")
+  channel   NotificationChannel @default(IN_APP)
+  read      Boolean @default(false)
+  readAt    DateTime? @map("read_at")
+  sentAt    DateTime? @map("sent_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, userId, read])
+  @@map("notifications")
+}
+
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+  PUSH
+  WEBSOCKET
+}
+
+// ============================================================
+// AUDIT LOG
+// ============================================================
+
+model AuditLog {
+  id         String @id @default(uuid())
+  tenantId   String @map("tenant_id")
+  userId     String? @map("user_id")
+  action     String
+  entity     String
+  entityId   String @map("entity_id")
+  oldValues  Json?  @map("old_values")
+  newValues  Json?  @map("new_values")
+  ipAddress  String? @map("ip_address")
+  userAgent  String? @map("user_agent")
+  metadata   Json    @default("{}")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User?  @relation(fields: [userId], references: [id])
+
+  @@index([tenantId, entity, entityId])
+  @@index([tenantId, createdAt])
+  @@map("audit_logs")
+}
+
+// ============================================================
+// FILE MANAGEMENT
+// ============================================================
+
+model File {
+  id          String @id @default(uuid())
+  tenantId    String @map("tenant_id")
+  uploadedBy  String @map("uploaded_by")
+  filename    String
+  originalName String @map("original_name")
+  mimeType    String @map("mime_type")
+  size        Int
+  path        String
+  storageDriver String @default("local") @map("storage_driver")
+  entity      String?
+  entityId    String? @map("entity_id")
+  projectId   String? @map("project_id")
+  taskId      String? @map("task_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  uploader User   @relation(fields: [uploadedBy], references: [id])
+  project  Project? @relation(fields: [projectId], references: [id])
+  task     Task?   @relation(fields: [taskId], references: [id])
+
+  @@index([tenantId, entity, entityId])
+  @@map("files")
+}
+
+// ============================================================
+// COMMENTS
+// ============================================================
+
+model Comment {
+  id        String @id @default(uuid())
+  tenantId  String @map("tenant_id")
+  userId    String @map("user_id")
+  entity    String
+  entityId  String @map("entity_id")
+  parentId  String? @map("parent_id")
+  body      String
+  mentions  String[] @default([])
+  projectId String? @map("project_id")
+  taskId    String? @map("task_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user    User     @relation(fields: [userId], references: [id])
+  parent  Comment? @relation("CommentThread", fields: [parentId], references: [id])
+  replies Comment[] @relation("CommentThread")
+  project Project? @relation(fields: [projectId], references: [id])
+  task    Task?    @relation(fields: [taskId], references: [id])
+
+  @@index([tenantId, entity, entityId])
+  @@map("comments")
+}
+
+// ============================================================
+// TAGS & LABELS
+// ============================================================
+
+model Tag {
+  id       String @id @default(uuid())
+  tenantId String @map("tenant_id")
+  name     String
+  color    String @default("#6B7280")
+  category String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tenant      Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  assignments TagAssignment[]
+
+  @@unique([tenantId, name])
+  @@map("tags")
+}
+
+model TagAssignment {
+  id       String @id @default(uuid())
+  tagId    String @map("tag_id")
+  entity   String
+  entityId String @map("entity_id")
+  projectId String? @map("project_id")
+  clientId  String? @map("client_id")
+  taskId    String? @map("task_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tag     Tag      @relation(fields: [tagId], references: [id], onDelete: Cascade)
+  project Project? @relation(fields: [projectId], references: [id])
+  client  Client?  @relation(fields: [clientId], references: [id])
+  task    Task?    @relation(fields: [taskId], references: [id])
+
+  @@unique([tagId, entity, entityId])
+  @@map("tag_assignments")
+}
+
+// ============================================================
+// WORKFLOW ENGINE
+// ============================================================
+
+model Workflow {
+  id       String @id @default(uuid())
+  tenantId String @map("tenant_id")
+  name     String
+  entity   String @default("task")
+  statuses WorkflowStatus[]
+  isDefault Boolean @default(false) @map("is_default")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant      Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  transitions WorkflowTransition[]
+
+  @@unique([tenantId, name])
+  @@map("workflows")
+}
+
+model WorkflowStatus {
+  id         String @id @default(uuid())
+  workflowId String @map("workflow_id")
+  name       String
+  slug       String
+  color      String @default("#6B7280")
+  sortOrder  Int    @default(0) @map("sort_order")
+  isFinal    Boolean @default(false) @map("is_final")
+  isInitial  Boolean @default(false) @map("is_initial")
+
+  workflow     Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  fromTransitions WorkflowTransition[] @relation("TransitionFrom")
+  toTransitions   WorkflowTransition[] @relation("TransitionTo")
+
+  @@unique([workflowId, slug])
+  @@map("workflow_statuses")
+}
+
+model WorkflowTransition {
+  id           String @id @default(uuid())
+  workflowId   String @map("workflow_id")
+  fromStatusId String @map("from_status_id")
+  toStatusId   String @map("to_status_id")
+  name         String?
+  conditions   Json?
+
+  workflow   Workflow       @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  fromStatus WorkflowStatus @relation("TransitionFrom", fields: [fromStatusId], references: [id], onDelete: Cascade)
+  toStatus   WorkflowStatus @relation("TransitionTo", fields: [toStatusId], references: [id], onDelete: Cascade)
+
+  @@unique([workflowId, fromStatusId, toStatusId])
+  @@map("workflow_transitions")
+}
+
+// ============================================================
+// WEBHOOKS
+// ============================================================
+
+model Webhook {
+  id        String @id @default(uuid())
+  tenantId  String @map("tenant_id")
+  url       String
+  secret    String
+  events    String[]
+  isActive  Boolean @default(true) @map("is_active")
+  lastTriggeredAt DateTime? @map("last_triggered_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("webhooks")
+}
